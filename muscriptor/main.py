@@ -564,6 +564,19 @@ def serve(
             ),
         ),
     ] = None,
+    orphan_grace: Annotated[
+        float,
+        typer.Option(
+            "--orphan-grace",
+            min=0,
+            help=(
+                "Seconds a transcription keeps running with no client connected "
+                "(dropped connection, sleeping laptop) before it is cancelled. "
+                "A client that reconnects within it loses nothing. 0 stops it as "
+                "soon as the client is gone."
+            ),
+        ),
+    ] = 300.0,
 ):
     """Run the HTTP transcription server (POST /transcribe → SSE event stream)."""
     import logging
@@ -580,7 +593,11 @@ def serve(
     typer.echo("Loading model…")
     model = _load_model(model_path, _device, dtype)
     web_dir = Path(__file__).resolve().parent / "web_dist"
-    fastapi_app = create_app(model, web_dir=web_dir if web_dir.is_dir() else None)
+    fastapi_app = create_app(
+        model,
+        web_dir=web_dir if web_dir.is_dir() else None,
+        orphan_grace_s=orphan_grace,
+    )
     uvicorn.run(fastapi_app, host=host, port=port)
 
 

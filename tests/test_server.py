@@ -4,6 +4,7 @@ Uses a fake transcriber so no weights / audio decoding is required.
 """
 
 import base64
+import contextlib
 import io
 import json
 import threading
@@ -13,7 +14,10 @@ import zipfile
 from pathlib import Path
 from unittest.mock import create_autospec
 
+import httpx
 import numpy as np
+import pytest
+import uvicorn
 from mido import MidiFile
 from fastapi.testclient import TestClient
 
@@ -485,6 +489,214 @@ def test_concurrent_same_client_preempts(tmp_path):
     # B (the resubmit) ran to completion.
     assert out["B"][-1]["type"] == "transcription_complete"
     assert model.transcribe.call_count == 2
+
+
+# ---- resuming a dropped stream ---------------------------------------------
+# These run against a real uvicorn on a loopback port: TestClient hands back a
+# response only once the app has finished it, so it cannot drop one mid-stream.
+
+
+@contextlib.contextmanager
+def _live_server(app):
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not server.started:
+        assert time.monotonic() < deadline, "server never started"
+        time.sleep(0.01)
+    port = server.servers[0].sockets[0].getsockname()[1]
+    try:
+        with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=10) as client:
+            yield client
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+
+
+def _upload(tmp_path) -> dict:
+    return {"file": ("silent.wav", _wav_bytes(tmp_path), "audio/wav")}
+
+
+def _read_events(lines, count: int) -> list[dict]:
+    """The next `count` SSE events off `lines`, a streamed response's
+    `iter_lines()`."""
+    out: list[dict] = []
+    for line in lines:
+        if line.startswith("data: "):
+            out.append(json.loads(line[len("data: ") :]))
+            if len(out) == count:
+                break
+    return out
+
+
+def _events(resp) -> list[dict]:
+    """Every SSE event of a finished response, keepalive comments aside."""
+    return [
+        json.loads(line[len("data: ") :])
+        for line in resp.text.splitlines()
+        if line.startswith("data: ")
+    ]
+
+
+def test_job_survives_a_dropped_stream_and_resumes(tmp_path):
+    """The stream going away must not cost the notes: the job runs on, and a
+    client that comes back with its job id and position gets the rest."""
+    first_reached = threading.Event()
+    gate = threading.Event()
+    model, s0 = _blocking_transcribe_model(first_reached, gate)
+
+    with _live_server(create_app(model)) as client:
+        with client.stream("POST", "/transcribe", files=_upload(tmp_path)) as resp:
+            assert resp.status_code == 200
+            job_id = resp.headers["x-job-id"]
+            assert _read_events(resp.iter_lines(), 1) == [event_to_dict(s0)]
+            assert first_reached.wait(timeout=5)
+            # Leaving the block closes the connection mid-transcription.
+
+        gate.set()
+        resumed = _events(client.get(f"/transcribe/{job_id}/events?from=1"))
+        assert [e["type"] for e in resumed] == ["end", "transcription_complete"]
+
+        # From the start, a finished job replays everything.
+        replayed = _events(client.get(f"/transcribe/{job_id}/events"))
+        assert replayed[0] == event_to_dict(s0)
+        assert replayed[1:] == resumed
+    # Still one run: resuming read the job back, it did not start another.
+    assert model.transcribe.call_count == 1
+
+
+def test_resume_follows_a_job_that_is_still_running(tmp_path):
+    """Resuming mid-run replays what was missed, then carries on live."""
+    first_reached = threading.Event()
+    gate = threading.Event()
+    model, s0 = _blocking_transcribe_model(first_reached, gate)
+
+    with _live_server(create_app(model)) as client:
+        with client.stream("POST", "/transcribe", files=_upload(tmp_path)) as resp:
+            job_id = resp.headers["x-job-id"]
+            assert first_reached.wait(timeout=5)
+
+        with client.stream("GET", f"/transcribe/{job_id}/events") as resumed:
+            lines = resumed.iter_lines()
+            assert _read_events(lines, 1) == [event_to_dict(s0)]
+            gate.set()  # only now does the job produce the rest
+            rest = _read_events(lines, 2)
+        assert [e["type"] for e in rest] == ["end", "transcription_complete"]
+
+
+def test_resume_unknown_job_is_404():
+    client = TestClient(create_app(make_model()))
+    assert client.get("/transcribe/nope/events").status_code == 404
+    assert client.post("/transcribe/nope/cancel").status_code == 404
+
+
+def test_cancel_stops_the_job_and_a_resume_is_told(tmp_path):
+    first_reached = threading.Event()
+    gate = threading.Event()
+    model, s0 = _blocking_transcribe_model(first_reached, gate)
+
+    with _live_server(create_app(model)) as client:
+        with client.stream("POST", "/transcribe", files=_upload(tmp_path)) as resp:
+            job_id = resp.headers["x-job-id"]
+            assert first_reached.wait(timeout=5)
+            cancelled = client.post(f"/transcribe/{job_id}/cancel")
+            assert cancelled.json() == {"status": "ok"}
+            gate.set()
+            # The cancelled run's own stream just ends, with what it had.
+            resp.read()
+            assert _events(resp) == [event_to_dict(s0)]
+
+        # Coming back for it: the notes are still there, and it says it stopped.
+        resumed = _events(client.get(f"/transcribe/{job_id}/events"))
+        assert resumed == [event_to_dict(s0), {"type": "transcription_cancelled"}]
+
+        # The lock was released: another transcription can run.
+        again = client.post("/transcribe", files=_upload(tmp_path))
+        assert _events(again)[-1]["type"] == "transcription_complete"
+
+
+def test_job_nobody_listens_to_is_cancelled_after_the_grace(tmp_path, monkeypatch):
+    """A closed tab must not hold the transcription lock for the rest of the file."""
+    monkeypatch.setattr(server_module, "_MIN_ORPHAN_GRACE_S", 0.0)
+    first_reached = threading.Event()
+    gate = threading.Event()
+    model, s0 = _blocking_transcribe_model(first_reached, gate)
+
+    with _live_server(create_app(model, orphan_grace_s=0.3)) as client:
+        with client.stream("POST", "/transcribe", files=_upload(tmp_path)) as resp:
+            job_id = resp.headers["x-job-id"]
+            assert _read_events(resp.iter_lines(), 1) == [event_to_dict(s0)]
+            assert first_reached.wait(timeout=5)
+
+        time.sleep(1.5)  # nobody listening for longer than the grace
+        gate.set()
+        # The job sees it at its next event. Give it that before listening
+        # again, which is what would keep it alive.
+        time.sleep(0.5)
+        resumed = _events(client.get(f"/transcribe/{job_id}/events"))
+        assert resumed == [event_to_dict(s0), {"type": "transcription_cancelled"}]
+
+
+@pytest.mark.parametrize("grace", [0.0, 0.3])
+def test_listened_to_job_is_not_cancelled_by_the_grace(tmp_path, monkeypatch, grace):
+    """The grace counts time with no listener, not time since the job started
+    — even a grace of 0, which only means "stop once the client is gone"."""
+    monkeypatch.setattr(server_module, "_MIN_ORPHAN_GRACE_S", 0.2)
+    first_reached = threading.Event()
+    gate = threading.Event()
+    model, s0 = _blocking_transcribe_model(first_reached, gate)
+
+    with _live_server(create_app(model, orphan_grace_s=grace)) as client:
+        with client.stream("POST", "/transcribe", files=_upload(tmp_path)) as resp:
+            assert first_reached.wait(timeout=5)
+            time.sleep(1.0)
+            gate.set()
+            resp.read()
+            assert _events(resp)[-1]["type"] == "transcription_complete"
+
+
+def test_model_failure_is_reported_in_the_stream(tmp_path):
+    """A run that raises keeps the notes it had streamed, and says why it stopped."""
+    s0 = NoteStartEvent(pitch=60, start_time=0.0, index=0, instrument="piano")
+
+    def side_effect(*args, **kwargs):
+        yield s0
+        raise RuntimeError("out of memory")
+
+    model = make_model()
+    model.transcribe.side_effect = side_effect
+    client = TestClient(create_app(model))
+
+    resp = client.post("/transcribe", files=_upload(tmp_path))
+    assert _parse_sse(resp.text) == [
+        event_to_dict(s0),
+        {"type": "transcription_failed", "detail": "out of memory"},
+    ]
+    # And the lock is free for the next one.
+    model.transcribe.side_effect = None
+    model.transcribe.return_value = []
+    again = client.post("/transcribe", files=_upload(tmp_path))
+    assert _parse_sse(again.text)[-1]["type"] == "transcription_complete"
+
+
+def test_idle_stream_sends_keepalives(tmp_path, monkeypatch):
+    """Comment lines while nothing is happening, so proxies keep the stream open."""
+    monkeypatch.setattr(server_module, "_KEEPALIVE_S", 0.05)
+    first_reached = threading.Event()
+    gate = threading.Event()
+    model, _ = _blocking_transcribe_model(first_reached, gate)
+
+    with _live_server(create_app(model)) as client:
+        with client.stream("POST", "/transcribe", files=_upload(tmp_path)) as resp:
+            for line in resp.iter_lines():
+                if line.startswith(": keepalive"):
+                    break
+            else:
+                raise AssertionError("stream ended without a keepalive")
+            gate.set()
 
 
 # ---- /sheets ------------------------------------------------------------

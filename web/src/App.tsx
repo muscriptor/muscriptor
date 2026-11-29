@@ -83,6 +83,9 @@ export function App() {
   // check fails) or a per-file error (set when a transcription is rejected).
   // null = healthy and no file error.
   const [error, setError] = useState<AppError | null>(null);
+  // Shown above the piano roll: the connection dropped and is being restored,
+  // or the transcription ended early and what is on screen is partial.
+  const [notice, setNotice] = useState<string | null>(null);
   const [instruments, setInstruments] = useState<string[]>([]);
   // The finished transcription's exports
   const [result, setResult] = useState<TranscriptionResult | null>(null);
@@ -126,6 +129,7 @@ export function App() {
     // Refused (503) — stay on the welcome screen and count down to the retry.
     onBusy: ({ attempt, retryInMs }) =>
       setSubmit({ phase: "busy", retryAt: Date.now() + retryInMs, attempt }),
+    onNotice: setNotice,
     setAppState,
     setInstruments,
     setResult,
@@ -180,6 +184,7 @@ export function App() {
     rollRef.current?.clear();
     setInstruments([]);
     setResult(null);
+    setNotice(null);
     setUserScrolled(false);
     setAppState("idle");
     setSubmit({ phase: "idle" });
@@ -425,6 +430,14 @@ export function App() {
         </>
       ) : (
         <main className="mx-auto grid max-w-7xl grid-cols-[1fr_300px] gap-4 px-7 pb-12 pt-2 max-[760px]:grid-cols-1">
+          {notice !== null && (
+            <p
+              role="status"
+              className="col-span-full m-0 rounded-xl border border-red/40 bg-red/10 px-4 py-3 text-sm text-red"
+            >
+              {notice}
+            </p>
+          )}
           {/* Above the roll: exploring the result. */}
           <Controls
             audio={audio}

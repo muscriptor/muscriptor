@@ -1,4 +1,5 @@
 import {
+  useEffect,
   useRef,
   type Dispatch,
   type RefObject,
@@ -10,6 +11,7 @@ import type { AudioEngine } from "../audio";
 import type { ProgressEstimator } from "../progress";
 import { PianoRoll, type BeatGrid, type RollNote } from "../pianoroll";
 import type { ExportNote } from "../export";
+import { delay } from "../sse";
 
 type StartEvent = {
   type: "start";
@@ -33,8 +35,17 @@ type ProgressMsg = {
   completed: number; // chunks transcribed so far
   total: number; // total chunks
 };
+/** The run stopped early because the model raised; the notes before it stand. */
+type TranscriptionFailedEvent = { type: "transcription_failed"; detail: string };
+/** The run was stopped on the server (told only to a stream that reconnects). */
+type TranscriptionCancelledEvent = { type: "transcription_cancelled" };
 type StreamedEvent =
-  StartEvent | EndEvent | TranscriptionCompleteEvent | ProgressMsg;
+  | StartEvent
+  | EndEvent
+  | TranscriptionCompleteEvent
+  | ProgressMsg
+  | TranscriptionFailedEvent
+  | TranscriptionCancelledEvent;
 
 export type AppState = "idle" | "transcribing" | "done" | "error";
 
@@ -84,6 +95,10 @@ export interface TranscriptionDeps {
   /** Called each time the server refuses with 503 because it is busy with
    *  another transcription, with the wait until the automatic retry. */
   onBusy: (info: { attempt: number; retryInMs: number }) => void;
+  /** Something to tell the user about the run on screen without leaving it: the
+   *  connection dropped and is being re-established, or the transcription ended
+   *  early and what is shown is partial. null clears it. */
+  onNotice: (notice: string | null) => void;
   setAppState: (s: AppState) => void;
   /** Detected-instrument names, in first-seen order. */
   setInstruments: Dispatch<SetStateAction<string[]>>;
@@ -109,6 +124,7 @@ export function useTranscription(deps: TranscriptionDeps) {
     onError,
     onAccepted,
     onBusy,
+    onNotice,
     setAppState,
     setInstruments,
     setResult,
@@ -125,6 +141,22 @@ export function useTranscription(deps: TranscriptionDeps) {
   // The in-flight transcription, if any. Starting a new one aborts this so its
   // (now stale) SSE stream stops feeding notes into the freshly-reset UI/audio.
   const activeRef = useRef<AbortController | null>(null);
+  // The server-side job of the in-flight transcription, once it has one. The
+  // job outlives the connection, so stopping it takes saying so.
+  const jobRef = useRef<string | null>(null);
+
+  // A page that is really going away (closed, reloaded, navigated off) takes
+  // its notes with it, so the job has nobody left to finish for: stop it, or it
+  // would hold the server until the orphan grace runs out. Not when the page is
+  // only being put in the back/forward cache, where it may yet come back.
+  useEffect(() => {
+    function onPageHide(e: PageTransitionEvent) {
+      if (e.persisted || activeRef.current === null || jobRef.current === null) return;
+      navigator.sendBeacon(`/transcribe/${jobRef.current}/cancel`);
+    }
+    window.addEventListener("pagehide", onPageHide);
+    return () => window.removeEventListener("pagehide", onPageHide);
+  }, []);
 
   function addInstrument(name: string) {
     if (knownRef.current.has(name)) return;
@@ -140,6 +172,26 @@ export function useTranscription(deps: TranscriptionDeps) {
     notesRef.current = [];
     audio.reset();
     setUserScrolled(false);
+  }
+
+  /** A .mid of `notes` as they are, with no tempo: what there is to download
+   *  when the transcription never got as far as writing one. Keeps trying while
+   *  the server can't be reached, since the notes exist nowhere else. */
+  async function midiOfNotes(notes: ExportNote[], signal: AbortSignal): Promise<Blob> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const resp = await fetch("/export", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ notes, beat_grid: null }),
+          signal,
+        });
+        if (resp.ok) return new Blob([await resp.arrayBuffer()], { type: "audio/midi" });
+      } catch (e) {
+        if (signal.aborted) throw e;
+      }
+      await delay(Math.min(5000, 500 * 2 ** attempt), signal);
+    }
   }
 
   function midiBlobOf(base64: string): Blob {
@@ -198,6 +250,8 @@ export function useTranscription(deps: TranscriptionDeps) {
 
     reset();
     setResult(null);
+    onNotice(null);
+    jobRef.current = null;
     progress.reset();
     const midiFilename = file.name.replace(/\.[^/.]+$/, "") + ".mid";
     setAppState("transcribing");
@@ -217,6 +271,44 @@ export function useTranscription(deps: TranscriptionDeps) {
     let noteCount = 0;
     // Kept for the completion event, which fires after the stream has ended.
     let beatGrid: BeatGrid | null = null;
+    // The latest chunk anchor, to say how far an interrupted run got.
+    let chunks: { completed: number; total: number } | null = null;
+    // Why the run ended early, once it has; null while it hasn't.
+    let interruption: string | null = null;
+
+    // The run is over without having finished. Never throw away what it did
+    // produce: keep the notes on screen, playable and downloadable, and say
+    // that they are partial. Only a run with no notes at all is an error.
+    async function keepPartial(reason: string) {
+      const notes = notesRef.current;
+      if (notes.length === 0) {
+        setAppState("error");
+        track("transcription_error", { message: reason });
+        onError(`${reason}. Please try again.`);
+        return;
+      }
+      onNotice(`${reason}. Saving the ${notes.length} notes transcribed so far…`);
+      const midi = await midiOfNotes(notes, controller.signal);
+      if (isStale()) return;
+      setResult({ midi, notes, beatGrid: null, filename: midiFilename });
+      if (maxEnd > 0) audio.scheduleStop(maxEnd + 0.3);
+      setAppState("done");
+      const reached = chunks
+        ? ` (about ${Math.round(chunks.completed * 5)} s of the recording)`
+        : "";
+      onNotice(
+        `${reason}. This is a partial transcription: the ${notes.length} notes ` +
+          `transcribed before that${reached} are kept, and you can play and ` +
+          "download them. No tempo was detected for it.",
+      );
+      track("transcription_partial", {
+        note_count: notes.length,
+        chunks_completed: chunks?.completed,
+        chunks_total: chunks?.total,
+        message: reason,
+      });
+    }
+
     try {
       const cond = getConditioning();
       const extra = cond.length > 0 ? { instruments: cond } : undefined;
@@ -238,6 +330,19 @@ export function useTranscription(deps: TranscriptionDeps) {
             retry_in_s: Math.round(retryInMs / 1000),
           });
           onBusy({ attempt, retryInMs });
+        },
+        onJob: (jobId) => {
+          if (!isStale()) jobRef.current = jobId;
+        },
+        onConnection: (state) => {
+          if (isStale()) return;
+          track("transcription_connection", { state });
+          onNotice(
+            state === "lost"
+              ? "Lost the connection to the server. Reconnecting — the notes so " +
+                  "far are kept, and the transcription carries on on the server."
+              : null,
+          );
         },
       })) {
         // A newer upload took over while we were awaiting — drop this event so
@@ -263,6 +368,17 @@ export function useTranscription(deps: TranscriptionDeps) {
         if (ev.type === "progress") {
           // Coarse chunk anchor — the estimator smooths it into the live bar.
           progress.onAnchor(ev.completed, ev.total, performance.now());
+          chunks = { completed: ev.completed, total: ev.total };
+          continue;
+        }
+        if (ev.type === "transcription_failed") {
+          interruption = `The transcription stopped early on a server error (${ev.detail})`;
+          continue;
+        }
+        if (ev.type === "transcription_cancelled") {
+          interruption =
+            "The transcription was stopped on the server before it finished " +
+            "(the connection was gone for too long)";
           continue;
         }
         onEvent(ev);
@@ -270,6 +386,10 @@ export function useTranscription(deps: TranscriptionDeps) {
         if (ev.type === "end" && ev.end_time > maxEnd) maxEnd = ev.end_time;
       }
       if (isStale()) return;
+      if (interruption !== null) {
+        await keepPartial(interruption);
+        return;
+      }
       // Stop the transport ~0.3 s after the last note ends.
       if (maxEnd > 0) audio.scheduleStop(maxEnd + 0.3);
       setAppState("done");
@@ -295,6 +415,18 @@ export function useTranscription(deps: TranscriptionDeps) {
       // An abort (from being superseded) surfaces here as an error — ignore it
       // so it can't clobber the newer run.
       if (isStale() || controller.signal.aborted) return;
+      // The stream dropped and there is no job left to reconnect to: what has
+      // arrived is all there will be.
+      if (e instanceof TranscribeError && e.jobLost) {
+        try {
+          await keepPartial(
+            "The server lost this transcription before it finished (it may have restarted)",
+          );
+        } catch {
+          // Aborted while saving: the user has moved on.
+        }
+        return;
+      }
       setAppState("error");
       // Prefer the server's explanation (e.g. an undecodable file) over a
       // generic message; fall back when the failure was a network error or
@@ -309,7 +441,10 @@ export function useTranscription(deps: TranscriptionDeps) {
       });
       onError(message);
     } finally {
-      if (activeRef.current === controller) activeRef.current = null;
+      if (activeRef.current === controller) {
+        activeRef.current = null;
+        jobRef.current = null;
+      }
     }
   }
 
@@ -318,6 +453,16 @@ export function useTranscription(deps: TranscriptionDeps) {
    *  stops feeding notes into the audio engine — and so the server hears the
    *  disconnect while the user is still picking the next file. */
   function abort() {
+    if (activeRef.current !== null && jobRef.current !== null) {
+      // Dropping the connection no longer stops the job (that is what lets a
+      // dropped connection be recovered from), so tell the server. `keepalive`
+      // lets it go out even if the page is on its way out too.
+      fetch(`/transcribe/${jobRef.current}/cancel`, {
+        method: "POST",
+        keepalive: true,
+      }).catch(() => {});
+    }
+    jobRef.current = null;
     activeRef.current?.abort();
     activeRef.current = null;
   }
