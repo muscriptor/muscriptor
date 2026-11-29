@@ -60,7 +60,11 @@ services:
         # Analytics in the web UI with your own measurement ID. Unset (the
         # default) means the build contains no analytics at all.
         VITE_GA_MEASUREMENT_ID: ${VITE_GA_MEASUREMENT_ID:-}
-    command: ["--port", "80"]
+    # A reconnecting client can only pick its transcription up again on the
+    # replica running it, which a load-balanced request reaches by chance. So
+    # replicas stop a transcription once its client is gone (--orphan-grace 0),
+    # freeing the GPU for the next one; the page keeps the notes it received.
+    command: ["--port", "80", "--orphan-grace", "0"]
     environment:
       - HF_TOKEN=${HF_TOKEN:?HF_TOKEN must be set to pull the private weights}
     volumes:

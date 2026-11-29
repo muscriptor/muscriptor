@@ -13,6 +13,16 @@ beats}`, or null if no beats were found). `steady` says whether the tracked
 map. `onset_delay` is how late the streamed note times are against those
 beats: the MIDI has it taken out already, an SSE consumer has to subtract it.
 
+The transcription runs as a server-side job that outlives the connection: the
+response carries its id in the `X-Job-Id` header, and a client whose stream
+dropped (a proxy timeout, a laptop that went to sleep) picks it up again with
+GET /transcribe/{job_id}/events?from=N, N being the number of events it already
+has. That stream ends with `transcription_cancelled` if the job was stopped, and
+either stream with `transcription_failed` (`detail`) if the model raised. A job
+nobody is listening to is cancelled after `orphan_grace_s`; POST
+/transcribe/{job_id}/cancel stops one right away. Finished jobs are kept for an
+hour. When a stream sits idle it carries `: keepalive` comment lines.
+
 POST /export takes JSON instead: the streamed notes, that `beat_grid`, and
 `options` (`muscriptor.utils.midi.ExportOptions`: tempo/meter/downbeat
 corrections, quantization, gap filling), and returns the .mid written with
@@ -35,22 +45,23 @@ import base64
 import dataclasses
 import io
 import json
+import logging
 import os
 import tempfile
 import threading
 import time
+import uuid
 import wave
 import zipfile
 from pathlib import Path
-from typing import Annotated, Callable, Literal
+from typing import Annotated, AsyncIterator, Callable, Literal
 
 import numpy as np
 import torch
-from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from starlette.background import BackgroundTask
 
 from muscriptor.events import NoteEndEvent, NoteStartEvent, ProgressEvent
 from muscriptor.soundfonts import SF3_URL
@@ -105,6 +116,81 @@ def _check_duration(wav: torch.Tensor, sr: int) -> None:
                 f"the limit is {_MAX_TRANSCRIBE_DURATION_S // 60:.0f} minutes"
             ),
         )
+
+
+logger = logging.getLogger(__name__)
+
+# How long a /transcribe job nobody is listening to keeps running before it is
+# cancelled. Long enough to ride out a dropped connection or a short sleep,
+# short enough that a closed tab doesn't hold the transcription lock for the
+# rest of a long file.
+DEFAULT_ORPHAN_GRACE_S = 300.0
+# A job's own response starts listening a moment after its worker starts, so
+# even a grace of 0 ("stop as soon as the client is gone") waits this long.
+_MIN_ORPHAN_GRACE_S = 2.0
+# How long a finished job's events stay available to a client that comes back.
+_JOB_RETENTION_S = 60 * 60
+_MAX_RETAINED_JOBS = 8
+# An idle event stream says so this often, so that proxies with an idle timeout
+# keep it open and a dead connection is noticed.
+_KEEPALIVE_S = 15.0
+
+
+class TranscriptionJob:
+    """One /transcribe run: its events so far, and who is listening.
+
+    The worker thread appends the SSE payloads as it produces them; any number
+    of streams (the original response, later resumes) read them back from
+    whatever position they are at. Nothing here is tied to a connection, which
+    is the point: the notes survive the stream that was carrying them.
+    """
+
+    def __init__(self, client_id: str | None, cancel: threading.Event):
+        self.id = uuid.uuid4().hex
+        self.client_id = client_id
+        self.cancel = cancel
+        # None while running, then "complete", "cancelled" or "failed".
+        self.outcome: str | None = None
+        self.finished_at: float | None = None
+        self._payloads: list[str] = []
+        self._changed = threading.Condition()
+        self._listeners = 0
+        self._unheard_since = time.monotonic()
+
+    def append(self, payload: str) -> None:
+        with self._changed:
+            self._payloads.append(payload)
+            self._changed.notify_all()
+
+    def finish(self, outcome: str) -> None:
+        with self._changed:
+            self.outcome = outcome
+            self.finished_at = time.monotonic()
+            self._changed.notify_all()
+
+    def wait(self, position: int, timeout: float) -> tuple[list[str], str | None]:
+        """The payloads from `position` on, waiting up to `timeout` for one (or
+        for the job to end), and the job's outcome."""
+        with self._changed:
+            if len(self._payloads) <= position and self.outcome is None:
+                self._changed.wait(timeout)
+            return self._payloads[position:], self.outcome
+
+    def attach(self) -> None:
+        with self._changed:
+            self._listeners += 1
+
+    def detach(self) -> None:
+        with self._changed:
+            self._listeners -= 1
+            self._unheard_since = time.monotonic()
+
+    def unheard_for(self) -> float:
+        """Seconds since the last listener left; 0 while there is one."""
+        with self._changed:
+            if self._listeners > 0:
+                return 0.0
+            return time.monotonic() - self._unheard_since
 
 
 SHEETS_ZIP_NAME = "sheets.zip"
@@ -197,8 +283,71 @@ def event_to_dict(ev: NoteStartEvent | NoteEndEvent) -> dict:
     }
 
 
-def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> FastAPI:
+def create_app(
+    model: TranscriptionModel,
+    web_dir: str | Path | None = None,
+    orphan_grace_s: float = DEFAULT_ORPHAN_GRACE_S,
+) -> FastAPI:
     app = FastAPI(title="muscriptor")
+
+    orphan_grace = max(orphan_grace_s, _MIN_ORPHAN_GRACE_S)
+    # /transcribe jobs by id: the running one and the recently finished.
+    jobs: dict[str, TranscriptionJob] = {}
+    jobs_guard = threading.Lock()
+
+    def register_job(job: TranscriptionJob) -> None:
+        """Add `job`, forgetting finished ones that are old or over the cap."""
+        now = time.monotonic()
+        with jobs_guard:
+            finished = sorted(
+                (j for j in jobs.values() if j.finished_at is not None),
+                key=lambda j: j.finished_at,
+            )
+            keep = max(0, _MAX_RETAINED_JOBS - 1)
+            for index, old in enumerate(finished):
+                expired = now - old.finished_at > _JOB_RETENTION_S
+                if expired or index < len(finished) - keep:
+                    del jobs[old.id]
+            jobs[job.id] = job
+
+    def find_job(job_id: str) -> TranscriptionJob:
+        with jobs_guard:
+            job = jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="no such transcription job")
+        return job
+
+    async def job_stream(
+        job: TranscriptionJob, position: int, announce_cancel: bool
+    ) -> AsyncIterator[str]:
+        """`job`'s events from `position` on as SSE, until it ends.
+
+        Being a listener is what keeps an unfinished job alive (see
+        `orphan_grace_s`), so that is released however this stops — including
+        the client going away mid-stream, which cancels this generator.
+        """
+        job.attach()
+        try:
+            while True:
+                payloads, outcome = await asyncio.to_thread(
+                    job.wait, position, _KEEPALIVE_S
+                )
+                for payload in payloads:
+                    yield f"data: {payload}\n\n"
+                position += len(payloads)
+                if outcome is not None:
+                    # Events appended between the wait and the job ending.
+                    rest, _ = job.wait(position, 0)
+                    for payload in rest:
+                        yield f"data: {payload}\n\n"
+                    if outcome == "cancelled" and announce_cancel:
+                        payload = json.dumps({"type": "transcription_cancelled"})
+                        yield f"data: {payload}\n\n"
+                    return
+                if not payloads:
+                    yield ": keepalive\n\n"
+        finally:
+            job.detach()
 
     transcribe_lock = threading.Lock()
     # State of the run currently holding the lock (or the last one to have held
@@ -335,19 +484,33 @@ def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> 
             )
 
         # Acquire the single-transcription lock, preempting only a resubmit from
-        # this same client (see acquire_transcribe_lock). `release_lock` runs
-        # from whichever cleanup path fires first: the generator's finally
-        # (normal completion, errors, mid-stream disconnects) or the
-        # StreamingResponse background task (client disconnects before the
-        # generator is ever iterated, so its finally would never run) — either
-        # way the lock is released exactly once and never leaked.
+        # this same client (see acquire_transcribe_lock). The job's worker
+        # thread holds it for as long as it transcribes and releases it when it
+        # stops, whether or not anyone is still connected.
         cancel, release_lock = await acquire_transcribe_lock(
             x_client_id, cancellable=True
         )
+        job = TranscriptionJob(x_client_id, cancel)
 
-        def gen():
+        def run():
+            outcome = "failed"
             try:
                 events: list[NoteStartEvent | NoteEndEvent] = []
+
+                def stopped() -> bool:
+                    # A newer request from the same client preempted this run,
+                    # it was cancelled outright, or nobody has been listening
+                    # for too long.
+                    unheard_s = job.unheard_for()
+                    if not cancel.is_set() and unheard_s > orphan_grace:
+                        logger.info(
+                            "job %s: nobody listening for %.0f s, cancelling",
+                            job.id,
+                            unheard_s,
+                        )
+                        cancel.set()
+                    return cancel.is_set()
+
                 # batch_size=1 so each chunk's notes stream out as soon as it is
                 # generated, instead of waiting for a whole batch of chunks.
                 # no_eos_is_ok=True so one runaway chunk that never emits EOS only
@@ -358,30 +521,32 @@ def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> 
                     batch_size=1,
                     no_eos_is_ok=True,
                 ):
-                    # A newer request preempted this run — stop generating
-                    # (closing the model.transcribe generator) and release the
-                    # lock via the finally, at most one chunk after the signal.
-                    if cancel.is_set():
+                    # Stop generating (closing the model.transcribe generator)
+                    # and release the lock via the finally, at most one chunk
+                    # after the signal.
+                    if stopped():
+                        outcome = "cancelled"
                         return
                     if isinstance(ev, ProgressEvent):
                         # Coarse chunk-completion anchor — forward it but keep it
                         # out of the note list the MIDI file is built from.
-                        payload = json.dumps(
-                            {
-                                "type": "progress",
-                                "completed": ev.completed,
-                                "total": ev.total,
-                            }
+                        job.append(
+                            json.dumps(
+                                {
+                                    "type": "progress",
+                                    "completed": ev.completed,
+                                    "total": ev.total,
+                                }
+                            )
                         )
-                        yield f"data: {payload}\n\n"
                         continue
                     events.append(ev)
-                    payload = json.dumps(event_to_dict(ev))
-                    yield f"data: {payload}\n\n"
+                    job.append(json.dumps(event_to_dict(ev)))
                 # All notes streamed — build the MIDI file in memory (reusing the
                 # exact `muscriptor transcribe` logic) and send it as a final event
                 # with the bytes base64-encoded.
-                if cancel.is_set():
+                if stopped():
+                    outcome = "cancelled"
                     return
                 # Detect tempo/meter only now: it costs a few seconds of CPU and
                 # nothing before this point needs it, so the notes stream first.
@@ -401,43 +566,93 @@ def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> 
                 midi_b64 = base64.b64encode(midi_bytes).decode("ascii")
                 # The grid rides along so the UI can draw bar lines instead of a
                 # fixed seconds grid; null when no tempo was detected.
-                payload = json.dumps(
-                    {
-                        "type": "transcription_complete",
-                        "data": midi_b64,
-                        # Only the fields the UI draws with; `grid.beats` is an
-                        # ndarray and not JSON-serializable anyway.
-                        "beat_grid": {
-                            "bpm": grid.bpm,
-                            "beats_per_bar": grid.beats_per_bar,
-                            "first_downbeat": grid.first_downbeat,
-                            # Seconds the streamed note times sit late against
-                            # the beats; the MIDI already has it taken out, the
-                            # UI has to subtract it from the notes it drew.
-                            "onset_delay": grid.onset_delay,
-                            # What /export quantizes to unless told otherwise.
-                            "beat_subdivision": grid.beat_subdivision,
-                            "steady": grid.steady,
-                            # For the UI to draw bar lines that follow them, and
-                            # to send back to /export.
-                            "beats": None
-                            if grid.beats is None
-                            else [round(float(b), 3) for b in grid.beats],
+                job.append(
+                    json.dumps(
+                        {
+                            "type": "transcription_complete",
+                            "data": midi_b64,
+                            # Only the fields the UI draws with; `grid.beats` is an
+                            # ndarray and not JSON-serializable anyway.
+                            "beat_grid": {
+                                "bpm": grid.bpm,
+                                "beats_per_bar": grid.beats_per_bar,
+                                "first_downbeat": grid.first_downbeat,
+                                # Seconds the streamed note times sit late against
+                                # the beats; the MIDI already has it taken out, the
+                                # UI has to subtract it from the notes it drew.
+                                "onset_delay": grid.onset_delay,
+                                # What /export quantizes to unless told otherwise.
+                                "beat_subdivision": grid.beat_subdivision,
+                                "steady": grid.steady,
+                                # For the UI to draw bar lines that follow them, and
+                                # to send back to /export.
+                                "beats": None
+                                if grid.beats is None
+                                else [round(float(b), 3) for b in grid.beats],
+                            }
+                            if grid
+                            else None,
                         }
-                        if grid
-                        else None,
-                    }
+                    )
                 )
-                yield f"data: {payload}\n\n"
+                outcome = "complete"
+            except Exception as e:
+                # Nobody is waiting on this thread to hear it raise: say so in
+                # the stream, which keeps the notes that came before it usable.
+                logger.exception("job %s: transcription failed", job.id)
+                job.append(
+                    json.dumps({"type": "transcription_failed", "detail": str(e)})
+                )
             finally:
+                job.finish(outcome)
                 release_lock()
 
+        register_job(job)
+        try:
+            threading.Thread(
+                target=run, name=f"transcribe-{job.id[:8]}", daemon=True
+            ).start()
+        except BaseException:
+            job.finish("failed")
+            release_lock()
+            raise
+
         return StreamingResponse(
-            gen(),
+            # A cancelled run's own stream just ends, as it always has; it is
+            # the client coming back for a job that needs telling it stopped.
+            job_stream(job, 0, announce_cancel=False),
             media_type="text/event-stream",
-            background=BackgroundTask(release_lock),
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                "X-Job-Id": job.id,
+            },
+        )
+
+    @app.get("/transcribe/{job_id}/events")
+    async def transcribe_events(
+        job_id: str,
+        from_: Annotated[int, Query(alias="from", ge=0)] = 0,
+    ) -> StreamingResponse:
+        """Pick a /transcribe job's event stream up again from event `from`.
+
+        For a client whose stream dropped: the job kept running, and this
+        replays what it missed and carries on live. 404 once the job is
+        forgotten (an hour after it ended, or a server restart).
+        """
+        job = find_job(job_id)
+        return StreamingResponse(
+            job_stream(job, from_, announce_cancel=True),
+            media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
+
+    @app.post("/transcribe/{job_id}/cancel")
+    async def transcribe_cancel(job_id: str) -> dict:
+        """Stop a /transcribe job that is still running (a no-op otherwise)."""
+        job = find_job(job_id)
+        job.cancel.set()
+        return {"status": "ok"}
 
     @app.post("/transcribe/midi")
     async def transcribe_midi(

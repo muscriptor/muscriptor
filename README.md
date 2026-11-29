@@ -72,6 +72,15 @@ This gives you the same UI as hosted on https://muscriptor.kyutai.org/, just wit
 The sheet music download needs **MuseScore 4 or newer** installed separately (see
 [Sheet music](#sheet-music) below). Without it, everything except that download still works.
 
+A transcription keeps running on the server if the connection to it drops (a proxy that
+cuts long responses, a laptop going to sleep): the page reconnects on its own and carries on
+from the note it had reached. With nobody connected for longer than `--orphan-grace`
+seconds (5 minutes by default) the transcription is stopped. If it can't be finished at
+all, the notes transcribed up to then stay on screen and can still be downloaded.
+Reconnecting needs the server that is running the transcription: behind a load balancer
+with several servers, either route a client to the same one each time or pass
+`--orphan-grace 0`, which stops a transcription as soon as its client is gone.
+
 ## Command-line interface (CLI)
 
 ```bash
