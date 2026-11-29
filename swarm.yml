@@ -77,6 +77,12 @@ services:
         - "prometheus-port=80"
       replicas: 1
       resources:
+        # Hard cap per replica, so the kernel OOM-kills one runaway replica
+        # instead of starving the whole node. Replicas peaked at 11G over 1,645
+        # demo jobs (2026-11-29), so 24G leaves room for 15-minute uploads.
+        # Limits don't affect scheduling; only reservations do.
+        limits:
+          memory: 24G
         reservations:
           generic_resources:
             - discrete_resource_spec:
