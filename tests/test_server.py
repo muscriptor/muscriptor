@@ -336,7 +336,7 @@ def test_transcribe_midi_rejects_unknown_instrument(tmp_path):
 def test_transcribe_midi_rejects_audio_over_duration_limit(tmp_path, monkeypatch):
     """Audio longer than the 15-minute cap is rejected with 413, before the
     model is ever touched."""
-    monkeypatch.setattr(server_module, "_MAX_TRANSCRIBE_MIDI_DURATION_S", 0.05)
+    monkeypatch.setattr(server_module, "_MAX_TRANSCRIBE_DURATION_S", 0.05)
     model = make_model()
     client = TestClient(create_app(model), raise_server_exceptions=False)
     resp = client.post(
@@ -345,6 +345,21 @@ def test_transcribe_midi_rejects_audio_over_duration_limit(tmp_path, monkeypatch
     )
     assert resp.status_code == 413
     model.transcribe_and_postprocess.assert_not_called()
+
+
+def test_transcribe_rejects_audio_over_duration_limit(tmp_path, monkeypatch):
+    """/transcribe has the same cap, checked before taking the lock or touching
+    the model."""
+    monkeypatch.setattr(server_module, "_MAX_TRANSCRIBE_DURATION_S", 0.05)
+    model = make_model()
+    client = TestClient(create_app(model), raise_server_exceptions=False)
+    resp = client.post(
+        "/transcribe",
+        files={"file": ("silent.wav", _wav_bytes(tmp_path), "audio/wav")},
+    )
+    assert resp.status_code == 413
+    assert "the limit is" in resp.json()["detail"]
+    model.transcribe.assert_not_called()
 
 
 def _blocking_transcribe_model(first_reached: threading.Event, gate: threading.Event):

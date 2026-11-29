@@ -45,6 +45,7 @@ from pathlib import Path
 from typing import Annotated, Callable, Literal
 
 import numpy as np
+import torch
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -87,7 +88,24 @@ def _make_release_once(lock: threading.Lock):
     return release
 
 
-_MAX_TRANSCRIBE_MIDI_DURATION_S = 15 * 60
+# Longest audio /transcribe and /transcribe/midi accept. Memory grows with the
+# length of the audio: replicas handling hour-long uploads reached 55-60 GB and
+# starved their node.
+_MAX_TRANSCRIBE_DURATION_S = 15 * 60
+
+
+def _check_duration(wav: torch.Tensor, sr: int) -> None:
+    """Reject audio over _MAX_TRANSCRIBE_DURATION_S with a 413."""
+    duration_s = wav.shape[-1] / sr
+    if duration_s > _MAX_TRANSCRIBE_DURATION_S:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                f"audio file is {duration_s / 60:.1f} minutes long; "
+                f"the limit is {_MAX_TRANSCRIBE_DURATION_S // 60:.0f} minutes"
+            ),
+        )
+
 
 SHEETS_ZIP_NAME = "sheets.zip"
 
@@ -307,6 +325,8 @@ def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> 
                     detail=f"could not decode audio file '{file.filename}': {e}",
                 ) from e
 
+        _check_duration(wav, sr)
+
         unknown = [n for n in instruments if n not in MT3_FULL_PLUS_GROUP_NAMES]
         if unknown:
             raise HTTPException(
@@ -446,15 +466,7 @@ def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> 
                     detail=f"could not decode audio file '{file.filename}': {e}",
                 ) from e
 
-        duration_s = wav.shape[-1] / sr
-        if duration_s > _MAX_TRANSCRIBE_MIDI_DURATION_S:
-            raise HTTPException(
-                status_code=413,
-                detail=(
-                    f"audio file is {duration_s / 60:.1f} minutes long; "
-                    f"the limit is {_MAX_TRANSCRIBE_MIDI_DURATION_S // 60:.0f} minutes"
-                ),
-            )
+        _check_duration(wav, sr)
 
         unknown = [n for n in instruments if n not in MT3_FULL_PLUS_GROUP_NAMES]
         if unknown:
