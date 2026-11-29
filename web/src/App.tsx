@@ -30,6 +30,8 @@ import { track } from "./analytics";
 export type AppError = { kind: "server" | "file"; message: string };
 import { ProgressEstimator, formatClock } from "./progress";
 
+const V2_FEEDBACK_FORM_URL = "https://forms.gle/EgKFT2NA3eKphfmT6";
+
 type Screen = "welcome" | "transcribe";
 
 /**
@@ -464,7 +466,21 @@ export function App() {
                 getPlayhead={() => audio.seconds}
               />
             )}
-            <FeedbackLine className="mt-auto px-1" />
+            <div className="mt-auto flex flex-col gap-1 px-1">
+              {/* Optional V2 survey, offered only once a transcription is done:
+                  a plain link, nothing that interrupts. */}
+              {appState === "done" && (
+                <a
+                  href={V2_FEEDBACK_FORM_URL}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-xs text-accent underline underline-offset-4 opacity-90 hover:opacity-100"
+                >
+                  We're working on a V2 of Muscriptor, tell us what you'd like to see in it!
+                </a>
+              )}
+              <FeedbackLine />
+            </div>
           </div>
 
           {/* Below the roll: the transcription job itself — progress, export,
