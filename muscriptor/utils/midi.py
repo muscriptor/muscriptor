@@ -206,8 +206,16 @@ def rescaled_beats(beats: np.ndarray, scale: float, downbeat: float) -> np.ndarr
         doubled[0::2] = beats
         doubled[1::2] = (beats[:-1] + beats[1:]) / 2
         beats, scale = doubled, scale / 2
-    while scale < 1 and len(beats) >= 4:
-        beats, scale = beats[nearest(beats, downbeat) % 2 :: 2], scale * 2
+    while scale < 1:
+        first = nearest(beats, downbeat) % 2
+        thinned = beats[first::2]
+        if len(thinned) < 2:
+            # Too short to thin: keep the surviving beat and extend the next
+            # interval to twice its old length, so the tempo still halves.
+            step_at = first + 1 if first + 1 < len(beats) else first
+            step = 2 * (beats[step_at] - beats[step_at - 1])
+            thinned = np.array([beats[first], beats[first] + step])
+        beats, scale = thinned, scale * 2
     return beats
 
 

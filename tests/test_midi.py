@@ -549,6 +549,23 @@ def test_a_halved_beat_puts_notes_between_beats_and_halves_the_meter():
     assert _metas(midi, "time_signature")[0].numerator == 2
 
 
+@pytest.mark.parametrize(
+    "beats", [np.array([0.5, 1.1]), np.array([0.5, 1.1, 1.7])]
+)
+def test_a_halved_beat_with_a_short_grid_puts_notes_between_beats(beats):
+    """Even a two-beat grid must rescale: 0.5 halves the BPM and the beat spacing."""
+    midi = notes_to_midi(
+        _on_beats(beats, every=0.5),
+        beat_grid=_rubato_grid(beats),
+        options=ExportOptions(beat_scale=0.5),
+    )
+    ticks = _note_ticks(midi)
+    assert ticks[1] - ticks[0] == pytest.approx(midi.ticks_per_beat // 4, abs=2)
+    tempo = _metas(midi, "set_tempo")[0].tempo
+    assert mido.tempo2bpm(tempo) == pytest.approx(50, abs=1)
+    assert _metas(midi, "time_signature")[0].numerator == 2
+
+
 def test_a_given_downbeat_snaps_to_the_nearest_tracked_beat():
     beats = _accelerating_beats()
     notes = _on_beats(beats)
