@@ -180,6 +180,7 @@ class _FakeAudio:
     """Just enough of a model for detect_beat_grid_for's mode dispatch."""
 
     _load_wav = staticmethod(lambda tensor, sr: tensor)
+    _device = torch.device("cpu")
     detect_beat_grid_for = TranscriptionModel.detect_beat_grid_for
 
 
@@ -196,3 +197,25 @@ def test_detect_tempo_modes(monkeypatch):
     # true: the caller wanted to know.
     with pytest.raises(BeatDetectionError):
         model.detect_beat_grid_for((None, None), True)
+
+
+def test_detect_tempo_forwards_device(monkeypatch):
+    """Beat detection must run on the model's device, not silently on CPU."""
+    captured = {}
+
+    def fake_detect_grid(wav, sr, **kwargs):
+        captured.update(kwargs)
+        raise BeatDetectionError("stop before loading a real beat model")
+
+    monkeypatch.setattr(
+        "muscriptor.transcription_model.detect_grid", fake_detect_grid
+    )
+
+    class _WithDevice(_FakeAudio):
+        _device = torch.device("cuda", 3)
+
+    model = _WithDevice()
+    model.detect_beat_grid_for(
+        (torch.zeros(2, 100), 16000), "best-effort"
+    )
+    assert captured.get("device") == "cuda:3"
