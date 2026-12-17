@@ -691,7 +691,11 @@ class TranscriptionModel:
             return None
         tensor, sample_rate = audio if isinstance(audio, tuple) else (audio, None)
         try:
-            return detect_grid(self._load_wav(tensor, sample_rate), _SAMPLE_RATE)
+            return detect_grid(
+                self._load_wav(tensor, sample_rate),
+                _SAMPLE_RATE,
+                device=str(self._device),
+            )
         except BeatDetectionError as e:
             if mode is True:
                 raise
