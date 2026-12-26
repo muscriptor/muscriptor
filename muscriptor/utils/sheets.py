@@ -51,13 +51,15 @@ _INSTALL_HINT = (
     f"If it is installed somewhere unusual, set ${MUSESCORE_ENV_VAR} to it."
 )
 
-# MuseScore's MIDI import settings, passed with -M. HumanPerformance and
-# QuantValue are MuseScore 4's own defaults, but spell them out.
+# MuseScore's MIDI import settings, passed with -M. HumanPerformance is off so
+# MuseScore keeps the tempo map and bar lines MuScriptor already wrote into the
+# MIDI instead of running its own beat detection on import. QuantValue is
+# MuseScore 4's own default, but spell it out.
 # Element names and the QuantValue index are MuseScore's own; 2 == 1/16.
 _IMPORT_OPTIONS = """<?xml version="1.0" encoding="UTF-8"?>
 <MidiOptions>
   <QuantValue>2</QuantValue>
-  <HumanPerformance>true</HumanPerformance>
+  <HumanPerformance>false</HumanPerformance>
   <Duplets>false</Duplets>
   <Triplets>{triplets}</Triplets>
   <Quadruplets>false</Quadruplets>
