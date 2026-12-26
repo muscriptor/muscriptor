@@ -256,12 +256,15 @@ def test_write_sheets_creates_the_directory(tmp_path, monkeypatch):
 
 
 def test_write_sheets_passes_the_import_options(tmp_path, monkeypatch):
-    """HumanPerformance is what keeps the notation readable; if the -M file ever
-    stops being passed, the score silently fills with 128th notes."""
+    """HumanPerformance lets MuseScore run its own beat detection on import,
+    which ignores the tempo map and bar lines already written to the MIDI.
+    Leaving it off makes the engraved score follow the same grid as score.mid."""
     fake = _FakeMuseScore()
     monkeypatch.setattr(sheets, "_run", fake)
     sheets.write_sheets(b"MThd-fake", tmp_path / "sheets", musescore="/fake/mscore")
     assert "-M" in fake.calls[0]
+    assert "<HumanPerformance>false</HumanPerformance>" in fake.options[0]
+    assert "<HumanPerformance>true</HumanPerformance>" not in fake.options[0]
 
 
 def test_the_triplet_search_follows_the_quantized_flag(tmp_path, monkeypatch):
