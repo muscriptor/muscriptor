@@ -549,6 +549,18 @@ def test_a_halved_beat_puts_notes_between_beats_and_halves_the_meter():
     assert _metas(midi, "time_signature")[0].numerator == 2
 
 
+@pytest.mark.parametrize("scale, numerator", [(1, 4), (2, 8)])
+def test_a_whole_beat_scale_may_be_an_int(scale, numerator):
+    """What the server passes on: its `beat_scale` is 1, not 1.0."""
+    beats = _accelerating_beats()
+    midi = notes_to_midi(
+        _on_beats(beats),
+        beat_grid=_rubato_grid(beats),
+        options=ExportOptions(beat_scale=scale),
+    )
+    assert _metas(midi, "time_signature")[0].numerator == numerator
+
+
 def test_a_given_downbeat_snaps_to_the_nearest_tracked_beat():
     beats = _accelerating_beats()
     notes = _on_beats(beats)

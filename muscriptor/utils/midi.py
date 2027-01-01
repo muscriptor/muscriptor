@@ -151,7 +151,8 @@ def scaled_meter(beats_per_bar: int | None, scale: float) -> int | None:
     """
     if beats_per_bar is None:
         return None
-    scaled = beats_per_bar * scale
+    # The API passes whole scales as int, which has no is_integer() before Python 3.12.
+    scaled = float(beats_per_bar * scale)
     return int(scaled) if scaled >= 1 and scaled.is_integer() else beats_per_bar
 
 
